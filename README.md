@@ -1,1 +1,0 @@
-# vansa-face-pixel
