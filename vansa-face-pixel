@@ -1,0 +1,938 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Vansa — Not pixels. Not paint. Just numbers.</title>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #000000;
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      background: #000000;
+    }
+    #fallback {
+      position: fixed;
+      inset: 0;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      background: #000000;
+      color: #e6d7c8;
+      font-family: 'SF Mono', Consolas, Menlo, monospace;
+      font-size: 13px;
+      letter-spacing: 0.04em;
+      text-align: center;
+      cursor: pointer;
+      padding: 24px;
+    }
+    #fallback span {
+      border: 1px solid rgba(230, 215, 200, 0.35);
+      padding: 12px 20px;
+      border-radius: 6px;
+    }
+    #toast {
+      position: fixed;
+      bottom: 18px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: rgba(18, 16, 15, 0.88);
+      color: #e8dad0;
+      border: 1px solid rgba(232, 218, 208, 0.25);
+      padding: 8px 14px;
+      border-radius: 6px;
+      font-family: 'SF Mono', Consolas, Menlo, monospace;
+      font-size: 12px;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 0.25s ease;
+      white-space: nowrap;
+    }
+    #fileInput {
+      display: none;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="glCanvas"></canvas>
+
+  <div id="fallback">
+    <span>Foto Vansa belum terbaca. Pastikan file bernama <b>vansa.jpg</b> atau klik di sini untuk memilih foto</span>
+  </div>
+  <div id="toast"></div>
+  <input id="fileInput" type="file" accept="image/*" />
+
+  <script>
+    (function () {
+      // ============================================================
+      // PENGATURAN CEPAT UNTUK FOTO VANSA (MUDAH DISESUAIKAN)
+      // ============================================================
+      const CONFIG = {
+        // Daftar nama file yang otomatis dicari di folder GitHub yang sama
+        imageCandidates: [
+          'vansa.jpg',
+          'vansa.jpeg',
+          'vansa.png',
+          'Vansa.jpg',
+          'Vansa.jpeg',
+          'Vansa.png',
+          'vansa pixel.jpg'
+        ],
+
+        // Titik tujuan zoom (0.0 = kiri/atas, 0.5 = tengah, 1.0 = kanan/bawah)
+        // Tips: Saat dibuka di laptop, tekan Shift + Klik tepat di tengah mata Vansa
+        // untuk melihat koordinat persisnya, lalu salin angkanya ke sini jika perlu.
+        zoomFocusX: 0.50,
+        zoomFocusY: 0.36,
+
+        // Pusat pencahayaan studio & vignet halus (otomatis meredupkan pinggir latar ke hitam pekat)
+        vignetteCenterX: 0.50,
+        vignetteCenterY: 0.43,
+        vignetteRadiusX: 0.44, // Perbesar (mis. 0.49) jika ingin pinggiran kiri-kanan lebih tampak
+        vignetteRadiusY: 0.47, // Perbesar (mis. 0.51) jika ingin bagian atas-bawah lebih tampak
+
+        // Kepadatan butiran angka (0.55 = lebih renggang, 0.64 = pas seperti video, 0.72 = lebih padat)
+        stippleDensity: 0.64,
+
+        // Tingkat zoom akhir di mata
+        maxZoomDesktop: 2.75,
+        maxZoomMobile: 2.45
+      };
+
+      const canvas = document.getElementById('glCanvas');
+      const fallbackEl = document.getElementById('fallback');
+      const toastEl = document.getElementById('toast');
+      const fileInput = document.getElementById('fileInput');
+
+      let toastTimer = null;
+      function showToast(msg) {
+        toastEl.textContent = msg;
+        toastEl.style.opacity = '1';
+        if (toastTimer) clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => {
+          toastEl.style.opacity = '0';
+        }, 2800);
+      }
+
+      const gl = canvas.getContext('webgl', {
+        alpha: false,
+        antialias: false,
+        depth: false,
+        stencil: false,
+        powerPreference: 'high-performance',
+        preserveDrawingBuffer: false
+      });
+
+      if (!gl) {
+        fallbackEl.style.display = 'flex';
+        fallbackEl.innerHTML = '<span>Browser tidak mendukung WebGL.</span>';
+        return;
+      }
+
+      const pointRange = gl.getParameter(gl.ALIASED_POINT_SIZE_RANGE) || [1, 64];
+      const maxSupportedPt = Math.min(pointRange[1], 128);
+
+      // ============================================================
+      // 1. ATLAS ANGKA 0-9 ULTRA-TAJAM (1024x1024 MIPMAPPED)
+      // ============================================================
+      function createDigitAtlas(glCtx) {
+        const size = 1024;
+        const cell = size / 4; // 256x256 per angka
+        const c = document.createElement('canvas');
+        c.width = size;
+        c.height = size;
+        const ctx = c.getContext('2d');
+        ctx.clearRect(0, 0, size, size);
+
+        const tmp = document.createElement('canvas');
+        tmp.width = cell;
+        tmp.height = cell;
+        const tctx = tmp.getContext('2d', { willReadFrequently: true });
+
+        for (let i = 0; i < 10; i++) {
+          tctx.clearRect(0, 0, cell, cell);
+          tctx.fillStyle = '#ffffff';
+          tctx.strokeStyle = '#ffffff';
+          tctx.lineJoin = 'round';
+          tctx.textAlign = 'center';
+          tctx.textBaseline = 'middle';
+          tctx.font = '700 202px "SF Mono", "JetBrains Mono", Consolas, Menlo, "Courier New", monospace';
+          tctx.lineWidth = (i === 1 || i === 7) ? 6 : 2;
+          tctx.strokeText(String(i), cell * 0.5, cell * 0.52);
+          tctx.fillText(String(i), cell * 0.5, cell * 0.52);
+
+          const imgData = tctx.getImageData(0, 0, cell, cell).data;
+          let minX = cell, minY = cell, maxX = -1, maxY = -1;
+          for (let y = 0; y < cell; y++) {
+            const row = y * cell;
+            for (let x = 0; x < cell; x++) {
+              if (imgData[(row + x) * 4 + 3] > 20) {
+                if (x < minX) minX = x;
+                if (x > maxX) maxX = x;
+                if (y < minY) minY = y;
+                if (y > maxY) maxY = y;
+              }
+            }
+          }
+
+          const col = i % 4;
+          const rowIdx = Math.floor(i / 4);
+          if (maxX >= minX && maxY >= minY) {
+            const bw = maxX - minX + 1;
+            const bh = maxY - minY + 1;
+            const dstW = 178;
+            const dstH = 200;
+            const dstX = col * cell + (cell - dstW) * 0.5;
+            const dstY = rowIdx * cell + (cell - dstH) * 0.5;
+            ctx.drawImage(tmp, minX, minY, bw, bh, dstX, dstY, dstW, dstH);
+          }
+        }
+
+        const tex = glCtx.createTexture();
+        glCtx.bindTexture(glCtx.TEXTURE_2D, tex);
+        glCtx.pixelStorei(glCtx.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+        glCtx.texImage2D(glCtx.TEXTURE_2D, 0, glCtx.RGBA, glCtx.RGBA, glCtx.UNSIGNED_BYTE, c);
+        glCtx.generateMipmap(glCtx.TEXTURE_2D);
+        glCtx.texParameteri(glCtx.TEXTURE_2D, glCtx.TEXTURE_MIN_FILTER, glCtx.LINEAR_MIPMAP_LINEAR);
+        glCtx.texParameteri(glCtx.TEXTURE_2D, glCtx.TEXTURE_MAG_FILTER, glCtx.LINEAR);
+        glCtx.texParameteri(glCtx.TEXTURE_2D, glCtx.TEXTURE_WRAP_S, glCtx.CLAMP_TO_EDGE);
+        glCtx.texParameteri(glCtx.TEXTURE_2D, glCtx.TEXTURE_WRAP_T, glCtx.CLAMP_TO_EDGE);
+        return tex;
+      }
+
+      // ============================================================
+      // 2. SHADER WEBGL — OMBAK PASIR MIKRO + KUNCI KANAN-KE-KIRI
+      // ============================================================
+      const VERT_SRC = `
+        precision highp float;
+
+        attribute vec2 aTarget;
+        attribute float aLum;
+        attribute float aDigit;
+        attribute vec3 aRand;
+
+        uniform float uTime;
+        uniform vec2 uResolution;
+        uniform float uImgAspect;
+        uniform float uZoom;
+        uniform vec2 uFocus;
+        uniform float uCols;
+        uniform float uMaxPt;
+        uniform float uSizeMul;
+
+        varying float vDigit;
+        varying vec3 vColor;
+        varying float vAlpha;
+        varying float vPtSize;
+        varying float vFlow;
+
+        float smootherstep(float x) {
+          float t = clamp(x, 0.0, 1.0);
+          return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+        }
+
+        void main() {
+          // FASE 1 (0.0s - 1.1s): Kabut partikel mengalir muncul halus dari kiri atas
+          float introDiag = (aTarget.x * 0.55 + aTarget.y * 0.45);
+          float fadeIn = smootherstep((uTime - introDiag * 0.48 - aRand.x * 0.25) / 0.72);
+
+          // FASE 2 & 3 (1.4s - 4.0s): Sapuan kunci diagonal KANAN -> KIRI
+          float lockWave = (1.0 - aTarget.x) * 0.88 + aTarget.y * 0.14;
+          float sweepStart = 1.38 + lockWave * 1.48 + (aRand.x - 0.5) * 0.34;
+          float lockDur = 1.08 + aRand.y * 0.36;
+          float prog = clamp((uTime - sweepStart) / lockDur, 0.0, 1.0);
+
+          float biased = 1.0 - pow(max(1.0 - prog, 0.0001), 1.65);
+          float ease = smootherstep(biased);
+          float disperse = 1.0 - ease;
+          float dPow = disperse * disperse;
+
+          // Riak ombak fluida diagonal
+          float tf = uTime * 1.65;
+          float diag = aTarget.x * 9.5 + aTarget.y * 7.5;
+          float ripple1 = sin(diag * 1.35 - tf * 2.15 + aRand.x * 1.8);
+          float ripple2 = cos(aTarget.x * 13.0 - aTarget.y * 10.5 + tf * 1.60 + aRand.y * 2.4);
+          float swirlAng = aRand.z * 6.2831853 + tf * 0.65 + ripple1 * 1.30;
+          float swirlRad = (0.04 + 0.18 * aRand.y) * (0.72 + 0.28 * sin(tf * 0.9 + aRand.x * 6.28318));
+
+          vec2 streamVec = vec2(
+            -0.34 * dPow + cos(swirlAng) * swirlRad * disperse + ripple1 * 0.065 * disperse,
+            -0.20 * dPow + sin(swirlAng) * swirlRad * 0.78 * disperse + ripple2 * 0.055 * disperse
+          );
+
+          float twist = disperse * (aRand.x - 0.5) * 0.85;
+          float ct = cos(twist);
+          float st = sin(twist);
+          vec2 curved = vec2(
+            streamVec.x * ct - streamVec.y * st,
+            streamVec.x * st + streamVec.y * ct
+          );
+
+          vec2 pos = aTarget + curved;
+
+          // Proyeksi kamera presisi otomatis mengikuti rasio foto (portrait / square / landscape)
+          float viewAspect = uResolution.x / uResolution.y;
+          vec2 rel = pos - uFocus;
+          float scaleX;
+          float scaleY;
+          float portraitPxW;
+          if (viewAspect > uImgAspect) {
+            scaleY = 1.94 * uZoom;
+            scaleX = scaleY * (uImgAspect / viewAspect);
+            portraitPxW = uResolution.y * 0.97 * uImgAspect * uZoom;
+          } else {
+            scaleX = 1.94 * uZoom;
+            scaleY = scaleX * (viewAspect / uImgAspect);
+            portraitPxW = uResolution.x * 0.97 * uZoom;
+          }
+
+          vec2 ndc = vec2(rel.x * scaleX, -rel.y * scaleY);
+          gl_Position = vec4(ndc, 0.0, 1.0);
+
+          // Kilau pelan sebagian angka agar potret hidup
+          float flipTick = floor(uTime * 1.4 + aRand.z * 95.0);
+          float canFlip = step(0.92, aRand.x);
+          vDigit = mod(aDigit + canFlip * flipTick, 10.0);
+
+          // Butiran tetap halus seperti pasir mikro di 1.0x dan menjadi angka tajam saat zoom
+          float cellPx = portraitPxW / uCols;
+          float zoomFactor = mix(1.16, 1.24, smoothstep(1.4, 3.0, uZoom)) * uSizeMul;
+          float sizeJitter = 0.86 + 0.28 * aRand.z;
+          float lumSize = 0.88 + 0.24 * aLum;
+          float flowBoost = 1.0 + disperse * 0.25;
+          float ptSize = cellPx * zoomFactor * sizeJitter * lumSize * flowBoost;
+          ptSize = clamp(ptSize, 1.35, uMaxPt);
+          gl_PointSize = ptSize;
+          vPtSize = ptSize;
+          vFlow = disperse;
+
+          // Palet krem-taupe hangat vintage persis seperti video referensi
+          vec3 colShadow = vec3(0.42, 0.36, 0.34);
+          vec3 colMid    = vec3(0.75, 0.66, 0.62);
+          vec3 colHigh   = vec3(0.95, 0.89, 0.85);
+          vec3 col = aLum < 0.5
+            ? mix(colShadow, colMid, aLum * 2.0)
+            : mix(colMid, colHigh, (aLum - 0.5) * 2.0);
+
+          float waveSheen = 1.0 + disperse * (0.18 + 0.14 * ripple1);
+          float twinkle = 0.95 + 0.05 * sin(uTime * 2.2 + aRand.y * 45.0);
+          vColor = col * waveSheen * twinkle;
+          vAlpha = fadeIn * (0.64 + 0.36 * aLum) * (0.82 + 0.18 * ease);
+        }
+      `;
+
+      const FRAG_SRC = `
+        precision highp float;
+
+        uniform sampler2D uAtlas;
+
+        varying float vDigit;
+        varying vec3 vColor;
+        varying float vAlpha;
+        varying float vPtSize;
+        varying float vFlow;
+
+        void main() {
+          vec2 pc = gl_PointCoord;
+          float idx = floor(vDigit + 0.5);
+          float colIdx = mod(idx, 4.0);
+          float rowIdx = floor(idx / 4.0);
+          vec2 uv = (vec2(colIdx, rowIdx) + pc * 0.92 + 0.04) * 0.25;
+          float rawG = texture2D(uAtlas, uv).a;
+
+          vec2 d = pc - 0.5;
+          float dist = length(d);
+          float microSpeck = 1.0 - smoothstep(0.26, 0.48, dist);
+
+          float digitCrisp = smoothstep(0.16, 0.56, rawG);
+          float digitMix = smoothstep(2.6, 4.8, vPtSize);
+
+          float g = mix(microSpeck, digitCrisp, digitMix);
+          g = mix(g, max(g, microSpeck * 0.85), vFlow * 0.45);
+
+          if (g < 0.08) discard;
+          gl_FragColor = vec4(vColor, g * vAlpha);
+        }
+      `;
+
+      function compileShader(type, src) {
+        const s = gl.createShader(type);
+        gl.shaderSource(s, src);
+        gl.compileShader(s);
+        if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+          throw new Error(gl.getShaderInfoLog(s));
+        }
+        return s;
+      }
+
+      const program = gl.createProgram();
+      gl.attachShader(program, compileShader(gl.VERTEX_SHADER, VERT_SRC));
+      gl.attachShader(program, compileShader(gl.FRAGMENT_SHADER, FRAG_SRC));
+      gl.linkProgram(program);
+      if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+        throw new Error(gl.getProgramInfoLog(program));
+      }
+
+      const loc = {
+        aTarget: gl.getAttribLocation(program, 'aTarget'),
+        aLum: gl.getAttribLocation(program, 'aLum'),
+        aDigit: gl.getAttribLocation(program, 'aDigit'),
+        aRand: gl.getAttribLocation(program, 'aRand'),
+        uAtlas: gl.getUniformLocation(program, 'uAtlas'),
+        uTime: gl.getUniformLocation(program, 'uTime'),
+        uResolution: gl.getUniformLocation(program, 'uResolution'),
+        uImgAspect: gl.getUniformLocation(program, 'uImgAspect'),
+        uZoom: gl.getUniformLocation(program, 'uZoom'),
+        uFocus: gl.getUniformLocation(program, 'uFocus'),
+        uCols: gl.getUniformLocation(program, 'uCols'),
+        uMaxPt: gl.getUniformLocation(program, 'uMaxPt'),
+        uSizeMul: gl.getUniformLocation(program, 'uSizeMul')
+      };
+
+      const atlasTex = createDigitAtlas(gl);
+
+      // ============================================================
+      // 3. HELPER EASING & SEPARABLE BOX BLUR O(N)
+      // ============================================================
+      function smoothstep(e0, e1, x) {
+        const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0)));
+        return t * t * (3 - 2 * t);
+      }
+
+      function smootherstep(e0, e1, x) {
+        const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0)));
+        return t * t * t * (t * (t * 6 - 15) + 10);
+      }
+
+      function boxBlur(src, w, h, radius) {
+        const tmp = new Float32Array(w * h);
+        const dst = new Float32Array(w * h);
+        const inv = 1 / (radius * 2 + 1);
+
+        for (let y = 0; y < h; y++) {
+          const row = y * w;
+          let sum = src[row] * (radius + 1);
+          for (let i = 1; i <= radius; i++) {
+            sum += src[row + Math.min(w - 1, i)];
+          }
+          for (let x = 0; x < w; x++) {
+            tmp[row + x] = sum * inv;
+            const addX = Math.min(w - 1, x + radius + 1);
+            const subX = Math.max(0, x - radius);
+            sum += src[row + addX] - src[row + subX];
+          }
+        }
+
+        for (let x = 0; x < w; x++) {
+          let sum = tmp[x] * (radius + 1);
+          for (let i = 1; i <= radius; i++) {
+            sum += tmp[Math.min(h - 1, i) * w + x];
+          }
+          for (let y = 0; y < h; y++) {
+            dst[y * w + x] = sum * inv;
+            const addY = Math.min(h - 1, y + radius + 1);
+            const subY = Math.max(0, y - radius);
+            sum += tmp[addY * w + x] - tmp[subY * w + x];
+          }
+        }
+        return dst;
+      }
+
+      // ============================================================
+      // 4. PEMROSESAN POTRET UNIVERSAL (AUTO-CONTRAST + SOFT VIGNETTE)
+      //    Cocok untuk foto vertikal, kotak, maupun horizontal
+      // ============================================================
+      function buildParticlesFromImage(img) {
+        const srcW = img.naturalWidth || img.width;
+        const srcH = img.naturalHeight || img.height;
+        const srcAspect = srcW / srcH;
+
+        // Pilih resolusi pemrosesan proporsional agar kepadatan butiran selalu optimal
+        const isMobile = Math.min(window.innerWidth, window.innerHeight) < 700;
+        const targetLongSide = isMobile ? 740 : 1020;
+
+        let targetCropW, targetCropH;
+        if (srcAspect >= 1.0) {
+          targetCropW = targetLongSide;
+          targetCropH = Math.max(240, Math.round(targetLongSide / srcAspect));
+        } else {
+          targetCropH = targetLongSide;
+          targetCropW = Math.max(240, Math.round(targetLongSide * srcAspect));
+        }
+
+        const padSide = Math.round(targetCropW * 0.055);
+        const padTop = Math.round(targetCropH * 0.055);
+        const padBottom = Math.round(targetCropH * 0.055);
+        const outW = targetCropW + padSide * 2;
+        const outH = targetCropH + padTop + padBottom;
+
+        const off = document.createElement('canvas');
+        off.width = outW;
+        off.height = outH;
+        const ctx = off.getContext('2d', { willReadFrequently: true });
+        ctx.fillStyle = '#000000';
+        ctx.fillRect(0, 0, outW, outH);
+        ctx.drawImage(img, 0, 0, srcW, srcH, padSide, padTop, targetCropW, targetCropH);
+
+        const imgData = ctx.getImageData(0, 0, outW, outH).data;
+        const totalPx = outW * outH;
+        const rawLum = new Float32Array(totalPx);
+        const maskArr = new Float32Array(totalPx);
+
+        // Hitung luminansi & vignet elips lembut universal (tepi foto memudar alami ke hitam pekat)
+        for (let y = 0; y < outH; y++) {
+          const row = y * outW;
+          for (let x = 0; x < outW; x++) {
+            const idx = row + x;
+            if (x < padSide || x >= padSide + targetCropW || y < padTop || y >= padTop + targetCropH) {
+              rawLum[idx] = 0;
+              maskArr[idx] = 0;
+              continue;
+            }
+
+            const ox = (x - padSide) / targetCropW;
+            const oy = (y - padTop) / targetCropH;
+
+            const p4 = idx * 4;
+            const r = imgData[p4];
+            const g = imgData[p4 + 1];
+            const b = imgData[p4 + 2];
+            rawLum[idx] = (0.30 * r + 0.58 * g + 0.12 * b) / 255.0;
+
+            // Vignet elips organik yang memusatkan perhatian ke wajah & rambut/hijab
+            const vx = (ox - CONFIG.vignetteCenterX) / CONFIG.vignetteRadiusX;
+            const vy = (oy - CONFIG.vignetteCenterY) / CONFIG.vignetteRadiusY;
+            const vDist = Math.hypot(vx, vy);
+            const mRadial = 1.0 - smoothstep(0.68, 1.12, vDist);
+
+            // Feather halus di keempat tepi foto agar tidak pernah muncul garis batas kotak
+            const mEdgeL = smoothstep(0.0, 0.08, ox);
+            const mEdgeR = 1.0 - smoothstep(0.92, 1.0, ox);
+            const mEdgeT = smoothstep(0.0, 0.06, oy);
+            const mEdgeB = 1.0 - smoothstep(0.84, 1.0, oy);
+
+            maskArr[idx] = mRadial * mEdgeL * mEdgeR * mEdgeT * mEdgeB;
+          }
+        }
+
+        // Penajaman lokal 2 skala (detail bulu mata/bibir + dimensi 3D pipi/hidung)
+        const fineRad = isMobile ? 1 : 2;
+        const medRad = isMobile ? 12 : 17;
+        const blurFine = boxBlur(rawLum, outW, outH, fineRad);
+        const blurMed = boxBlur(rawLum, outW, outH, medRad);
+
+        // Auto-level (histogram persentil 4% & 98%) di area tengah potret
+        // Menjamin kontras dramatis baik untuk foto indoor redup maupun outdoor terang
+        const hist = new Uint32Array(256);
+        let histTotal = 0;
+        const enhArr = new Float32Array(totalPx);
+
+        for (let i = 0; i < totalPx; i++) {
+          const m = maskArr[i];
+          if (m < 0.015) continue;
+          const l = rawLum[i];
+          const enh = Math.max(0, Math.min(1, l + 0.76 * (l - blurFine[i]) + 0.40 * (l - blurMed[i])));
+          enhArr[i] = enh;
+          if (m > 0.35) {
+            hist[(enh * 255) | 0]++;
+            histTotal++;
+          }
+        }
+
+        let pLow = 0.07;
+        let pHigh = 0.85;
+        if (histTotal > 100) {
+          const lowTarget = histTotal * 0.04;
+          const highTarget = histTotal * 0.985;
+          let acc = 0;
+          let foundLow = false;
+          for (let b = 0; b < 256; b++) {
+            acc += hist[b];
+            if (!foundLow && acc >= lowTarget) {
+              pLow = b / 255;
+              foundLow = true;
+            }
+            if (acc >= highTarget) {
+              pHigh = b / 255;
+              break;
+            }
+          }
+        }
+        const span = Math.max(0.28, pHigh - pLow);
+
+        const faceCx = (padSide + CONFIG.vignetteCenterX * targetCropW) / outW;
+        const faceCy = (padTop + CONFIG.vignetteCenterY * targetCropH) / outH;
+        const eyeCx = (padSide + CONFIG.zoomFocusX * targetCropW) / outW;
+        const eyeCy = (padTop + CONFIG.zoomFocusY * targetCropH) / outH;
+
+        const finalLum = new Float32Array(totalPx);
+        const errBuf = new Float32Array(totalPx);
+
+        for (let y = 1; y < outH - 1; y++) {
+          const row = y * outW;
+          const ny = y / outH;
+          for (let x = 1; x < outW - 1; x++) {
+            const idx = row + x;
+            const m = maskArr[idx];
+            if (m < 0.015) continue;
+
+            const nx = x / outW;
+            const enh = enhArr[idx];
+
+            // Pencahayaan studio low-key lembut terpusat di area wajah
+            const dfx = (nx - faceCx) / 0.36;
+            const dfy = (ny - faceCy) / 0.44;
+            const studioLight = 0.56 + 0.50 * Math.exp(-(dfx * dfx + dfy * dfy) * 0.92);
+
+            let norm = (enh - pLow) / span;
+            norm = Math.max(0, Math.min(1, norm));
+            const sCurve = norm * norm * (3.0 - 2.0 * norm);
+            let graded = (0.38 * Math.pow(norm, 0.94) + 0.62 * sCurve) * studioLight;
+
+            // Penajaman kontras mikro halus di sekitar area fokus mata
+            const dEye = Math.pow((nx - eyeCx) / 0.16, 2) + Math.pow((ny - eyeCy) / 0.09, 2);
+            const eyeZone = Math.exp(-dEye * 1.6);
+            if (eyeZone > 0.02) {
+              const eyeC = Math.max(0, Math.min(1, (graded - 0.34) * 1.24 + 0.34));
+              graded = graded * (1.0 - eyeZone * 0.45) + eyeC * (eyeZone * 0.45);
+            }
+
+            const val = Math.max(0, Math.min(1, graded * m));
+            finalLum[idx] = val;
+            errBuf[idx] = val * CONFIG.stippleDensity;
+          }
+        }
+
+        let seed = 28122026;
+        function rand() {
+          seed |= 0;
+          seed = (seed + 0x6D2B79F5) | 0;
+          let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+          t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+          return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        }
+
+        const maxCapacity = Math.ceil(totalPx * 0.45);
+        const tmpTargets = new Float32Array(maxCapacity * 2);
+        const tmpLums = new Float32Array(maxCapacity);
+        const tmpDigits = new Float32Array(maxCapacity);
+        const tmpRands = new Float32Array(maxCapacity * 3);
+        let count = 0;
+
+        // Serpentine Floyd-Steinberg blue-noise stippling
+        for (let y = 0; y < outH; y++) {
+          const leftToRight = (y & 1) === 0;
+          const step = leftToRight ? 1 : -1;
+          const startX = leftToRight ? 0 : outW - 1;
+          const endX = leftToRight ? outW : -1;
+          const row = y * outW;
+
+          for (let x = startX; x !== endX; x += step) {
+            const idx = row + x;
+            if (maskArr[idx] < 0.015) continue;
+
+            const oldVal = errBuf[idx];
+            const threshold = 0.5 + (rand() - 0.5) * 0.16;
+            const newVal = oldVal >= threshold ? 1.0 : 0.0;
+
+            if (newVal > 0.5 && count < maxCapacity) {
+              const jx = (x + 0.5 + (rand() - 0.5) * 0.86) / outW;
+              const jy = (y + 0.5 + (rand() - 0.5) * 0.86) / outH;
+              tmpTargets[count * 2] = Math.max(0, Math.min(1, jx));
+              tmpTargets[count * 2 + 1] = Math.max(0, Math.min(1, jy));
+              tmpLums[count] = Math.max(0.12, finalLum[idx]);
+              tmpDigits[count] = Math.floor(rand() * 10);
+              tmpRands[count * 3] = rand();
+              tmpRands[count * 3 + 1] = rand();
+              tmpRands[count * 3 + 2] = rand();
+              count++;
+            }
+
+            const err = oldVal - newVal;
+            const x1 = x + step;
+            const xm1 = x - step;
+            if (x1 >= 0 && x1 < outW) {
+              errBuf[row + x1] += err * (7 / 16);
+            }
+            if (y + 1 < outH) {
+              const nextRow = (y + 1) * outW;
+              if (xm1 >= 0 && xm1 < outW) {
+                errBuf[nextRow + xm1] += err * (3 / 16);
+              }
+              errBuf[nextRow + x] += err * (5 / 16);
+              if (x1 >= 0 && x1 < outW) {
+                errBuf[nextRow + x1] += err * (1 / 16);
+              }
+            }
+          }
+        }
+
+        return {
+          count,
+          cols: outW,
+          targets: tmpTargets.subarray(0, count * 2),
+          lums: tmpLums.subarray(0, count),
+          digits: tmpDigits.subarray(0, count),
+          rands: tmpRands.subarray(0, count * 3),
+          imgAspect: outW / outH,
+          eyeCx,
+          eyeCy,
+          padSideNorm: padSide / outW,
+          padTopNorm: padTop / outH,
+          cropWNorm: targetCropW / outW,
+          cropHNorm: targetCropH / outH
+        };
+      }
+
+      // ============================================================
+      // 5. LOOP RENDER 60 FPS — TIMELINE VIDEO 23 DETIK
+      // ============================================================
+      let particleCount = 0;
+      let gridCols = 1020;
+      let imgAspect = 1.0;
+      let eyeFocus = { x: 0.50, y: 0.36 };
+      let currentMeta = null;
+      let currentZoom = 1.0;
+      let currentFocus = { x: 0.5, y: 0.5 };
+      let animTime = 0;
+      let lastNow = 0;
+      let warmupFrames = 0;
+      let rafId = null;
+      let manualZoom = 1.0;
+      let sizeMul = 1.0;
+      let buffers = null;
+
+      function createBuf(data) {
+        const b = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, b);
+        gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+        return b;
+      }
+
+      function resize() {
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const w = Math.floor(window.innerWidth * dpr);
+        const h = Math.floor(window.innerHeight * dpr);
+        if (canvas.width !== w || canvas.height !== h) {
+          canvas.width = w;
+          canvas.height = h;
+        }
+        gl.viewport(0, 0, canvas.width, canvas.height);
+      }
+
+      window.addEventListener('resize', resize);
+      resize();
+
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) lastNow = performance.now();
+      });
+
+      function resetTimeline() {
+        manualZoom = 1.0;
+        animTime = 0;
+        warmupFrames = 2;
+        lastNow = performance.now();
+      }
+
+      function startAnimation(data) {
+        fallbackEl.style.display = 'none';
+        particleCount = data.count;
+        gridCols = data.cols;
+        imgAspect = data.imgAspect;
+        eyeFocus = { x: data.eyeCx, y: data.eyeCy };
+        currentMeta = data;
+
+        if (buffers) {
+          gl.deleteBuffer(buffers.target);
+          gl.deleteBuffer(buffers.lum);
+          gl.deleteBuffer(buffers.digit);
+          gl.deleteBuffer(buffers.rand);
+        }
+
+        buffers = {
+          target: createBuf(data.targets),
+          lum: createBuf(data.lums),
+          digit: createBuf(data.digits),
+          rand: createBuf(data.rands)
+        };
+
+        gl.useProgram(program);
+
+        gl.bindBuffer(gl.ARRAY_BUFFER, buffers.target);
+        gl.enableVertexAttribArray(loc.aTarget);
+        gl.vertexAttribPointer(loc.aTarget, 2, gl.FLOAT, false, 0, 0);
+
+        gl.bindBuffer(gl.ARRAY_BUFFER, buffers.lum);
+        gl.enableVertexAttribArray(loc.aLum);
+        gl.vertexAttribPointer(loc.aLum, 1, gl.FLOAT, false, 0, 0);
+
+        gl.bindBuffer(gl.ARRAY_BUFFER, buffers.digit);
+        gl.enableVertexAttribArray(loc.aDigit);
+        gl.vertexAttribPointer(loc.aDigit, 1, gl.FLOAT, false, 0, 0);
+
+        gl.bindBuffer(gl.ARRAY_BUFFER, buffers.rand);
+        gl.enableVertexAttribArray(loc.aRand);
+        gl.vertexAttribPointer(loc.aRand, 3, gl.FLOAT, false, 0, 0);
+
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, atlasTex);
+        gl.uniform1i(loc.uAtlas, 0);
+
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+        gl.clearColor(0.0, 0.0, 0.0, 1.0);
+
+        resetTimeline();
+        if (rafId) cancelAnimationFrame(rafId);
+        rafId = requestAnimationFrame(renderFrame);
+      }
+
+      function renderFrame(now) {
+        rafId = requestAnimationFrame(renderFrame);
+
+        if (warmupFrames > 0) {
+          warmupFrames--;
+          lastNow = now;
+        } else {
+          const dt = Math.min(0.033, Math.max(0, (now - lastNow) * 0.001));
+          lastNow = now;
+          animTime += dt;
+        }
+
+        const t = animTime;
+
+        const introBreathe = 0.94 + 0.06 * smootherstep(0.0, 4.3, t);
+        const zEase = smootherstep(5.5, 22.8, t);
+        const isPortrait = window.innerHeight > window.innerWidth;
+        const maxZoom = isPortrait ? CONFIG.maxZoomMobile : CONFIG.maxZoomDesktop;
+        const autoZoom = introBreathe * Math.pow(maxZoom, zEase);
+        const finalZoom = autoZoom * manualZoom;
+
+        const panEase = smootherstep(5.5, 19.5, t);
+        const focusX = 0.5 + (eyeFocus.x - 0.5) * panEase;
+        const focusY = 0.5 + (eyeFocus.y - 0.5) * panEase;
+
+        currentZoom = finalZoom;
+        currentFocus.x = focusX;
+        currentFocus.y = focusY;
+
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.useProgram(program);
+        gl.uniform1f(loc.uTime, t);
+        gl.uniform2f(loc.uResolution, canvas.width, canvas.height);
+        gl.uniform1f(loc.uImgAspect, imgAspect);
+        gl.uniform1f(loc.uZoom, finalZoom);
+        gl.uniform2f(loc.uFocus, focusX, focusY);
+        gl.uniform1f(loc.uCols, gridCols);
+        gl.uniform1f(loc.uMaxPt, maxSupportedPt);
+        gl.uniform1f(loc.uSizeMul, sizeMul);
+
+        gl.drawArrays(gl.POINTS, 0, particleCount);
+      }
+
+      // Klik / tap normal: ulang animasi dari awal
+      // Shift + Klik (di laptop): atur titik fokus zoom tepat di posisi kursor (misal tengah mata Vansa)
+      canvas.addEventListener('click', (e) => {
+        if (!buffers) return;
+        if (e.shiftKey && currentMeta) {
+          const rect = canvas.getBoundingClientRect();
+          const ndcX = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+          const ndcY = 1 - ((e.clientY - rect.top) / rect.height) * 2;
+          const viewAspect = canvas.width / canvas.height;
+          let scaleX, scaleY;
+          if (viewAspect > imgAspect) {
+            scaleY = 1.94 * currentZoom;
+            scaleX = scaleY * (imgAspect / viewAspect);
+          } else {
+            scaleX = 1.94 * currentZoom;
+            scaleY = scaleX * (viewAspect / imgAspect);
+          }
+          const imgX = currentFocus.x + ndcX / scaleX;
+          const imgY = currentFocus.y - ndcY / scaleY;
+          eyeFocus.x = Math.max(0.05, Math.min(0.95, imgX));
+          eyeFocus.y = Math.max(0.05, Math.min(0.95, imgY));
+
+          const origX = ((eyeFocus.x - currentMeta.padSideNorm) / currentMeta.cropWNorm);
+          const origY = ((eyeFocus.y - currentMeta.padTopNorm) / currentMeta.cropHNorm);
+          showToast('Fokus mata diset: zoomFocusX: ' + origX.toFixed(2) + ', zoomFocusY: ' + origY.toFixed(2));
+          return;
+        }
+        resetTimeline();
+      });
+
+      window.addEventListener('keydown', (e) => {
+        if (!buffers) return;
+        if (e.code === 'Space' || e.key === 'r' || e.key === 'R') {
+          resetTimeline();
+        } else if (e.key === '[' || e.key === '-') {
+          sizeMul = Math.max(0.65, sizeMul - 0.06);
+        } else if (e.key === ']' || e.key === '=') {
+          sizeMul = Math.min(1.50, sizeMul + 0.06);
+        }
+      });
+
+      canvas.addEventListener('wheel', (e) => {
+        if (!buffers) return;
+        e.preventDefault();
+        const factor = e.deltaY < 0 ? 1.08 : 0.925;
+        manualZoom = Math.max(0.75, Math.min(4.5, manualZoom * factor));
+      }, { passive: false });
+
+      // ============================================================
+      // 6. MUAT OTOMATIS FOTO VANSA
+      // ============================================================
+      function loadImageFromSrc(src, onFail) {
+        const img = new Image();
+        img.crossOrigin = 'anonymous';
+        img.onload = () => {
+          try {
+            const data = buildParticlesFromImage(img);
+            startAnimation(data);
+          } catch (err) {
+            if (onFail) onFail();
+            else fallbackEl.style.display = 'flex';
+          }
+        };
+        img.onerror = () => {
+          if (onFail) onFail();
+          else fallbackEl.style.display = 'flex';
+        };
+        img.src = src;
+      }
+
+      function tryCandidates(index) {
+        if (index >= CONFIG.imageCandidates.length) {
+          fallbackEl.style.display = 'flex';
+          return;
+        }
+        loadImageFromSrc(encodeURI(CONFIG.imageCandidates[index]), () => tryCandidates(index + 1));
+      }
+
+      fallbackEl.addEventListener('click', () => fileInput.click());
+      fileInput.addEventListener('change', (e) => {
+        const file = e.target.files && e.target.files[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = (ev) => loadImageFromSrc(ev.target.result);
+        reader.readAsDataURL(file);
+      });
+
+      tryCandidates(0);
+    })();
+  </script>
+</body>
+</html>
